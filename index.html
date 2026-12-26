@@ -164,7 +164,11 @@ strong,b{font-weight:700}
 .btn-red{background:var(--red);color:#fff;border-color:var(--ink)}
 .btn-orange{background:var(--orange);color:#1a1100;border-color:var(--ink)}
 .btn-blue{background:var(--blue);color:#04101f;border-color:var(--ink)}
-.btn-green:hover:not(:disabled),.btn-red:hover:not(:disabled),.btn-orange:hover:not(:disabled),.btn-blue:hover:not(:disabled){color:var(--text);filter:brightness(1.25);border-color:var(--ink);background:inherit}
+.btn-green:hover:not(:disabled),.btn-red:hover:not(:disabled),.btn-orange:hover:not(:disabled),.btn-blue:hover:not(:disabled){filter:brightness(1.15);border-color:var(--ink)}
+.btn-green:hover:not(:disabled){background:var(--green);color:#06140b}
+.btn-red:hover:not(:disabled){background:var(--red);color:#fff}
+.btn-orange:hover:not(:disabled){background:var(--orange);color:#1a1100}
+.btn-blue:hover:not(:disabled){background:var(--blue);color:#04101f}
 .btn-sm{padding:.35rem .65rem;font-size:.76rem}
 .btn-icon{padding:0;width:32px;height:32px;font-size:.85rem}
 .btn-icon.btn-sm{width:32px;height:32px}
@@ -756,6 +760,7 @@ svg text{font-family:var(--f-b)}
             targetStreak: 3,
             learnBatchSize: 10,
             allowTypo: true,
+            requestRetention: 0.9,
             sentenceDir: 'vi-en',
             sentenceSource: 'saved',
             geminiKey: '',
@@ -780,6 +785,7 @@ svg text{font-family:var(--f-b)}
         try {
           const raw = localStorage.getItem(STORAGE_KEY);
           if (!raw) {
+            GistSync.lock(); // máy mới / bộ nhớ bị reset → khoá đẩy Gist
             this.data = this.getSeedData();
             this.save();
           } else {
@@ -806,7 +812,9 @@ svg text{font-family:var(--f-b)}
           } catch (backupErr) {}
           this.data = this.getSeedData();
           this._loadCorrupted = true;
+          GistSync.lock(); // dữ liệu vừa bị thay bằng bộ mẫu → không cho đẩy lên Gist
         }
+        this.migrateSRS();
         this.applyTheme();
         this.recalculateStreak();
       },
@@ -818,6 +826,13 @@ svg text{font-family:var(--f-b)}
         } catch (e) {
           alert('Không thể lưu dữ liệu vào trình duyệt (có thể bộ nhớ đầy hoặc đang ở chế độ ẩn danh).');
         }
+      },
+
+      /* Bổ sung trạng thái FSRS-7 cho thẻ cũ (SM-2 / FSRS đời trước). Không đổi ngày đến hạn. */
+      migrateSRS() {
+        (this.data.words || []).forEach(w => {
+          if (w && w.srs) SRSEngine.migrate(w.srs);
+        });
       },
 
       applyTheme() {
@@ -872,6 +887,8 @@ svg text{font-family:var(--f-b)}
         if (copy.settings) {
           copy.settings.geminiKey = '';   // không xuất API key ra file sao lưu
           copy.settings.githubToken = ''; // không xuất GitHub token ra file sao lưu
+          delete copy.settings.gistId;       // cấu hình đồng bộ là của riêng từng máy
+          delete copy.settings.gistAutoSync;
         }
         const blob = new Blob([JSON.stringify(copy, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
@@ -904,8 +921,9 @@ svg text{font-family:var(--f-b)}
             if (!parsed.settings.githubToken) parsed.settings.githubToken = keepGhToken;
             if (!parsed.settings.gistId) parsed.settings.gistId = keepGistId;
             if (!parsed.settings.gistFile) parsed.settings.gistFile = keepGistFile;
-            if (typeof parsed.settings.gistAutoSync !== 'boolean') parsed.settings.gistAutoSync = keepGistAuto;
+            parsed.settings.gistAutoSync = keepGistAuto; // file sao lưu không được tự bật/tắt đồng bộ
             this.data = parsed;
+            this.migrateSRS();
             this.save();
             this.applyTheme();
             alert('Nhập dữ liệu thành công!');
@@ -989,64 +1007,271 @@ svg text{font-family:var(--f-b)}
     };
 
     /* ==========================================================================
-       MODULE 3: THUẬT TOÁN SPACED REPETITION (SM-2 TINH GỌN)
+       MODULE 3: LẶP LẠI NGẮT QUÃNG — FSRS-7 (chỉ phần scheduler)
+       Chuyển sang JavaScript từ open-spaced-repetition/fsrs-rs, bản v7.0.0 (commit 47b8a16):
+       src/inference_v7.rs (tham số mặc định), src/model_v7.rs (công thức),
+       src/model.rs (khởi tạo lần ôn đầu).
        ========================================================================== */
-    const SRSEngine = {
-      computeNext(srs, rating) {
-        let ease = srs.ease || 2.5;
-        let interval = srs.interval || 0;
-        let repetitions = srs.repetitions || 0;
-        let lapses = srs.lapses || 0;
-        let dueDate = Utils.getLocalDateStr(0);
-        let status = srs.status || 'learning';
+    const FSRS7_DEFAULT_WEIGHTS = Object.freeze([
+      0.1104, 2.2395, 3.9221, 11.7841, 6.1686, 0.6457, 3.6807, 1.9795, 0.0, 1.3826, 0.7024, 0.5999,
+      0.8146, 0.6398, 1.0, 1.3207, 0.6707, 3.8668, 0.4416, 0.0934, 1.8631, 0.6162, 1.0869, 0.1567,
+      0.0801, 0.2421, 0.9464, 0.1433, 0.7145, 0.0, 0.5667, 0.3734, 0.5333, 0.3048
+    ]);
 
-        if (rating === 'forgot') {
-          repetitions = 0;
-          interval = 0;
-          ease = Math.max(1.3, +(ease - 0.2).toFixed(2));
-          lapses += 1;
-          dueDate = Utils.getLocalDateStr(0);
-          status = 'learning';
-        } else if (rating === 'hard') {
-          interval = Math.max(1, Math.round(interval * 1.2));
-          ease = Math.max(1.3, +(ease - 0.15).toFixed(2));
-          repetitions += 1;
-          dueDate = Utils.getLocalDateStr(interval);
-          status = interval >= 21 ? 'mastered' : 'learning';
-        } else if (rating === 'good') {
-          if (repetitions === 0) interval = 1;
-          else if (repetitions === 1) interval = 3;
-          else interval = Math.max(1, Math.round(interval * ease));
-          repetitions += 1;
-          dueDate = Utils.getLocalDateStr(interval);
-          status = interval >= 21 ? 'mastered' : 'learning';
-        } else if (rating === 'easy') {
-          const base = interval === 0 ? 1 : interval;
-          interval = Math.max(2, Math.round(base * ease * 1.3));
-          ease = +(ease + 0.15).toFixed(2);
-          repetitions += 1;
-          dueDate = Utils.getLocalDateStr(interval);
-          status = interval >= 21 ? 'mastered' : 'learning';
-        }
+    /* Trạng thái trí nhớ: { stability (dài hạn), stabilityFast (ngắn hạn), difficulty } */
+    const FSRS7 = {
+      w: FSRS7_DEFAULT_WEIGHTS,
+      S_MIN: 0.0001,
+      S_MAX: 36500,
+      D_MIN: 1,
+      D_MAX: 10,
+      MIN_T: 1 / 86400,
 
+      clamp(x, lo, hi) { return Math.min(hi, Math.max(lo, x)); },
+      clampS(s) { return this.clamp(s, this.S_MIN, this.S_MAX); },
+      clampD(d) { return this.clamp(d, this.D_MIN, this.D_MAX); },
+
+      /* Thành phần nhanh của đường quên: trả về [R, dR/dt] */
+      fastPart(t, stabilityFast) {
+        const w = this.w;
+        const s = this.clampS(stabilityFast);
+        const decay = -this.clamp(w[23] * Math.pow(s, w[33] - 0.3), 0.01, 0.95);
+        const factor = Math.exp(Math.min(Math.log(w[25]) / decay, 60)) - 1;
+        const base = 1 + factor * (t / s);
+        return [Math.pow(base, decay), decay * Math.pow(base, decay - 1) * factor / s];
+      },
+
+      /* Đường quên hỗn hợp (mixed power forgetting curve): trả về [R, dR/dt] */
+      curve(t, m) {
+        const w = this.w;
+        t = Math.max(0, t);
+        const s = Math.max(m.stability, this.S_MIN);
+        const sFast = Math.max(m.stabilityFast, this.S_MIN);
+        const d = this.clampD(m.difficulty);
+
+        const [r1, dr1] = this.fastPart(t, sFast);
+
+        const decay2 = -this.clamp(w[24], 0.01, 0.95);
+        const factor2 = Math.pow(w[26], 1 / decay2) - 1;
+        const dScale = Math.exp((d - 5) * (w[32] - 0.3));
+        const b2 = 1 + factor2 * dScale * (t / s);
+        const r2 = Math.pow(b2, decay2);
+        const dr2 = decay2 * Math.pow(b2, decay2 - 1) * factor2 * dScale / s;
+
+        const k1 = w[27] * Math.pow(sFast, -w[29]);
+        const k2 = w[28] * Math.pow(s, w[30]) * Math.exp((d - 5) * (w[31] - 0.5));
+        const sum = k1 + k2;
+        const scale = 1 - 2e-5;
+        return [(k1 * r1 + k2 * r2) / sum * scale + 1e-5, (k1 * dr1 + k2 * dr2) / sum * scale];
+      },
+
+      retrievability(t, m) { return this.curve(t, m)[0]; },
+
+      /* k = 7: ổn định dài hạn · k = 15: ổn định ngắn hạn */
+      nextStability(s, d, r, rating, k) {
+        const w = this.w;
+        const fail = w[k + 3] * (Math.pow(s + 1, w[k + 4]) - 1) * Math.exp((1 - r) * w[k + 5]);
+        const postLapse = Math.min(s, fail);
+        if (rating === 1) return this.clampS(postLapse);
+        const hardPenalty = rating === 2 ? w[k + 6] : 1;
+        const easyBonus = rating === 4 ? w[k + 7] : 1;
+        const inc = Math.exp(w[k] - 1.5) * (11 - d) * Math.pow(s, -w[k + 1]) *
+          (Math.exp((1 - r) * w[k + 2]) - 1) * hardPenalty * easyBonus + 1;
+        return this.clampS(Math.max(postLapse, s * inc));
+      },
+
+      initDifficulty(rating) {
+        return this.w[4] - Math.exp(this.w[5] * (rating - 1)) + 1;
+      },
+
+      nextDifficulty(d, rating, r) {
+        let delta = -this.w[6] * (rating - 3);
+        if (rating === 1) delta *= (r + 0.1);
+        const next = d + (10 - d) * delta / 9;
+        return this.clampD(this.initDifficulty(4) * 0.01 + next * 0.99);
+      },
+
+      initState(rating) {
+        const stability = this.clampS(this.w[rating - 1]);
         return {
-          ease,
-          interval,
-          repetitions,
-          dueDate,
-          lapses,
-          lastReviewed: Utils.getLocalDateStr(0),
-          lastRating: rating,
-          status
+          stability,
+          stabilityFast: this.clampS(stability * 0.8),
+          difficulty: this.clampD(this.initDifficulty(rating))
         };
       },
 
-      getPreviewLabels(srs) {
+      /* t: số ngày (có thể lẻ, ôn trong cùng ngày cũng được) */
+      nextState(m, t, rating) {
+        const s = this.clampS(m.stability);
+        const sFast = this.clampS(m.stabilityFast);
+        const d = this.clampD(m.difficulty);
+        t = Math.max(0, t);
+        const r = this.retrievability(t, { stability: s, stabilityFast: sFast, difficulty: d });
+        const stability = this.nextStability(s, d, r, rating, 7);
+        let stabilityFast = this.nextStability(sFast, d, this.fastPart(t, sFast)[0], rating, 15);
+        if (rating === 1) stabilityFast = Math.min(stabilityFast, stability * 0.8);
+        return {
+          stability,
+          stabilityFast: this.clampS(stabilityFast),
+          difficulty: this.nextDifficulty(d, rating, r)
+        };
+      },
+
+      /* Số ngày (lẻ) để R giảm còn đúng tỷ lệ mục tiêu: Newton trên log(t), dự phòng chia đôi */
+      intervalFor(m, retention) {
+        const target = this.clamp(retention, 0.0001, 0.9999);
+        const minLog = Math.log(this.MIN_T), maxLog = Math.log(this.S_MAX);
+        let logT = Math.log(Math.max(m.stability, m.stabilityFast, this.MIN_T));
+        for (let i = 0; i < 7; i++) {
+          logT = this.clamp(logT, minLog, maxLog);
+          const t = this.clamp(Math.exp(logT), this.MIN_T, this.S_MAX);
+          const [r, dr] = this.curve(t, m);
+          logT -= this.clamp((r - target) / Math.min(dr * t, -1e-12), -4, 4);
+          if (!Number.isFinite(logT)) return this.intervalByBisection(m, target);
+        }
+        const interval = this.clamp(Math.exp(logT), 0, this.S_MAX);
+        return Math.abs(this.retrievability(interval, m) - target) <= 1e-3
+          ? interval
+          : this.intervalByBisection(m, target);
+      },
+
+      intervalByBisection(m, target) {
+        let low = 0, high = Math.max(m.stability, m.stabilityFast, 1);
+        while (this.retrievability(high, m) > target && high < this.S_MAX) high = Math.min(high * 2, this.S_MAX);
+        for (let i = 0; i < 50; i++) {
+          const mid = (low + high) / 2;
+          if (this.retrievability(mid, m) > target) low = mid; else high = mid;
+        }
+        return this.clamp((low + high) / 2, 0, this.S_MAX);
+      },
+
+      /* Cầu nối SM-2 → FSRS-7 (memory_state_from_sm2): tìm độ ổn định sao cho
+         sau đúng "interval" ngày, xác suất nhớ = "retention". stabilityFast = 0.8 × stability. */
+      stateFromInterval(interval, retention = 0.9, difficulty = 5) {
+        const days = this.clampS(interval);
+        const at = logS => {
+          const stability = this.clampS(Math.exp(logS));
+          return { stability, stabilityFast: this.clampS(stability * 0.8), difficulty: this.clampD(difficulty) };
+        };
+        let low = Math.log(this.S_MIN), high = Math.log(this.S_MAX);
+        if (retention <= this.retrievability(days, at(low))) return at(low);
+        if (retention >= this.retrievability(days, at(high))) return at(high);
+        for (let i = 0; i < 50; i++) {
+          const mid = (low + high) / 2;
+          const r = this.retrievability(days, at(mid));
+          if (Math.abs(r - retention) <= 1e-6) return at(mid);
+          if (r < retention) low = mid; else high = mid;
+        }
+        return at((low + high) / 2);
+      }
+    };
+
+    /* Lớp nối giữa FSRS-7 và dữ liệu w.srs của app */
+    const SRSEngine = {
+      MASTERED_DAYS: 21,
+      RATINGS: { forgot: 1, hard: 2, good: 3, easy: 4 },
+
+      requestRetention() {
+        const r = Number(Store.data && Store.data.settings.requestRetention);
+        return r >= 0.7 && r <= 0.99 ? r : 0.9;
+      },
+
+      blank() {
+        return { ease: 2.5, interval: 0, repetitions: 0, dueDate: null, lapses: 0, lastReviewed: null, lastRating: null, status: 'new' };
+      },
+
+      hasMemory(srs) {
+        return srs.stability > 0 && srs.stabilityFast > 0 && Number.isFinite(srs.difficulty);
+      },
+
+      /* Chuyển đổi mềm, sửa trực tiếp trên srs. Giữ nguyên dueDate, interval, lapses, repetitions. */
+      migrate(srs) {
+        if (this.hasMemory(srs)) return false;
+        const interval = Number(srs.interval) || 0;
+        const oldStability = Number(srs.stability) || 0; // FSRS đời trước: stability = S90
+        if (!oldStability && !interval && !srs.lastReviewed) return false; // thẻ mới
+
+        let memory;
+        if (oldStability > 0) {
+          const d = Number(srs.difficulty);
+          memory = FSRS7.stateFromInterval(oldStability, 0.9, Number.isFinite(d) ? d : 5);
+        } else if (interval > 0) {
+          memory = FSRS7.stateFromInterval(interval, 0.9);
+        } else {
+          memory = FSRS7.initState(1); // lần cuối bấm "Quên"
+        }
+
+        let lastReviewedAt = srs.lastReviewedAt || null;
+        if (!lastReviewedAt && srs.lastReviewed) {
+          const [y, m, d] = srs.lastReviewed.split('-').map(Number);
+          const date = new Date(y, m - 1, d, 12);
+          if (!Number.isNaN(date.getTime())) lastReviewedAt = date.toISOString();
+        }
+        Object.assign(srs, memory, { scheduledDays: interval, elapsedDays: 0, lastReviewedAt });
+        return true;
+      },
+
+      elapsedDays(srs, now) {
+        const last = Date.parse(srs.lastReviewedAt || '');
+        if (Number.isFinite(last)) return Math.max(0, (now - last) / 86400000);
+        return srs.lastReviewed ? Math.max(0, Utils.diffDays(srs.lastReviewed, Utils.getLocalDateStr(0))) : 0;
+      },
+
+      /* Tính cả 4 khả năng cùng lúc để luôn giữ thứ tự Quên < Khó < Tốt < Dễ */
+      schedule(srs, now = Date.now()) {
+        const card = { ...srs };
+        this.migrate(card);
+        const known = this.hasMemory(card);
+        const elapsed = known ? this.elapsedDays(card, now) : 0;
+        const retention = this.requestRetention();
+        const memory = {};
+        const days = {};
+        Object.entries(this.RATINGS).forEach(([name, rating]) => {
+          memory[name] = known ? FSRS7.nextState(card, elapsed, rating) : FSRS7.initState(rating);
+        });
+        const max = FSRS7.S_MAX;
+        const whole = name => Math.round(FSRS7.intervalFor(memory[name], retention));
+        days.forgot = 0; // lặp lại ngay trong phiên
+        days.hard = FSRS7.clamp(whole('hard'), 1, max - 2);
+        days.good = FSRS7.clamp(whole('good'), days.hard + 1, max - 1);
+        days.easy = FSRS7.clamp(whole('easy'), days.good + 1, max);
+        return { card, elapsed, memory, days };
+      },
+
+      computeNext(srs, rating, now = Date.now()) {
+        const name = this.RATINGS[rating] ? rating : 'good';
+        const { card, elapsed, memory, days } = this.schedule(srs, now);
+        const interval = days[name];
+        const passed = name === 'good' || name === 'easy';
+        return {
+          ...card,
+          ...memory[name],
+          interval,
+          scheduledDays: interval,
+          elapsedDays: +elapsed.toFixed(4),
+          // "Khó" không tăng số lần nhớ tốt; "Quên" đưa về 0 (FSRS không dùng số này để tính lịch)
+          repetitions: name === 'forgot' ? 0 : (card.repetitions || 0) + (passed ? 1 : 0),
+          lapses: (card.lapses || 0) + (name === 'forgot' ? 1 : 0),
+          dueDate: Utils.getLocalDateStr(interval),
+          lastReviewed: Utils.getLocalDateStr(0),
+          lastReviewedAt: new Date().toISOString(),
+          lastRating: name,
+          status: interval >= this.MASTERED_DAYS ? 'mastered' : 'learning'
+        };
+      },
+
+      /* Từ vừa học gõ xong = lần ôn đầu tiên, đánh giá "Tốt" */
+      graduate() {
+        return { ...this.computeNext(this.blank(), 'good'), repetitions: 0 };
+      },
+
+      getPreviewLabels(srs, now) {
+        const { days } = this.schedule(srs, now || Date.now());
         return {
           forgot: '< 10 phút',
-          hard: `${this.computeNext(srs, 'hard').interval} ngày`,
-          good: `${this.computeNext(srs, 'good').interval} ngày`,
-          easy: `${this.computeNext(srs, 'easy').interval} ngày`
+          hard: `${days.hard} ngày`,
+          good: `${days.good} ngày`,
+          easy: `${days.easy} ngày`
         };
       }
     };
@@ -1209,16 +1434,7 @@ svg text{font-family:var(--f-b)}
             if (this.session.mode === 'deck' && !word.learn.completed) {
               word.learn.completed = true;
               word.learn.completedAt = Utils.getLocalDateStr(0);
-              word.srs = {
-                ease: 2.5,
-                interval: 1,
-                repetitions: 0,
-                dueDate: Utils.getLocalDateStr(1),
-                lapses: 0,
-                lastReviewed: Utils.getLocalDateStr(0),
-                lastRating: 'good',
-                status: 'learning'
-              };
+              word.srs = SRSEngine.graduate();
             } else if (this.session.mode === 'group' && this.session.updateSRS) {
               word.srs = SRSEngine.computeNext(word.srs, 'good');
             }
@@ -2077,6 +2293,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
       isFlipped: false,
       completedCount: 0,
       updateSRS: true,
+      shownAt: 0,
 
       start(wordIds, direction = 'vi-en', mode = 'srs', updateSRS = true) {
         if (!wordIds || wordIds.length === 0) return;
@@ -2090,6 +2307,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
       },
 
       prepareCard() {
+        this.shownAt = Date.now();
         this.isFlipped = false;
         if (this.direction === 'mixed') {
           this.currentDir = Math.random() < 0.5 ? 'vi-en' : 'en-vi';
@@ -2119,7 +2337,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
 
         if (word) {
           if (this.updateSRS) {
-            word.srs = SRSEngine.computeNext(word.srs, rating);
+            word.srs = SRSEngine.computeNext(word.srs, rating, this.shownAt);
             Store.logActivity('review', rating);
           } else {
             word.srs.lastRating = rating;
@@ -3533,7 +3751,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
 
           const word = Store.data.words.find(w => w.id === ReviewSession.queue[0]);
           if (!word) { ReviewSession.queue.shift(); return this.viewReview(); }
-          const previews = SRSEngine.getPreviewLabels(word.srs);
+          const previews = SRSEngine.getPreviewLabels(word.srs, ReviewSession.shownAt);
           const isFrontVi = ReviewSession.currentDir === 'vi-en';
 
           return `
@@ -3759,7 +3977,11 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
         const dueCount = Store.getDueWords().length;
         const masteredCount = words.filter(w => w.srs.status === 'mastered').length;
         const newCount = words.filter(w => !w.learn.completed).length;
-        const learningCount = Math.max(0, words.length - newCount - masteredCount - dueCount);
+        // Donut: mỗi từ chỉ thuộc đúng 1 nhóm (từ thuần thục đang đến hạn tính vào "Đến hạn")
+        const today = Utils.getLocalDateStr(0);
+        const masteredNotDue = words.filter(w => w.learn.completed && w.srs.status === 'mastered'
+          && !(w.srs.dueDate && w.srs.dueDate <= today)).length;
+        const learningCount = Math.max(0, words.length - newCount - masteredNotDue - dueCount);
 
         const totals = Store.data.stats.reviewLog.reduce((acc, r) => {
           acc.good += (r.goodEasyCount || 0);
@@ -3795,7 +4017,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
           <div class="grid-2 mt-1">
             <div class="card">
               <h3>Phân bố trạng thái từ</h3>
-              ${Charts.renderDonut({ new: newCount, learning: learningCount, due: dueCount, mastered: masteredCount })}
+              ${Charts.renderDonut({ new: newCount, learning: learningCount, due: dueCount, mastered: masteredNotDue })}
             </div>
 
             <div class="card">
@@ -3810,7 +4032,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
               ${Store.data.decks.length === 0 ? '<p class="muted">Chưa có bộ từ.</p>' : Store.data.decks.map(d => {
                 const dw = words.filter(w => w.deckId === d.id);
                 const t = dw.length || 1;
-                const m = dw.filter(w => w.srs.status === 'mastered').length;
+                const m = dw.filter(w => w.learn.completed && w.srs.status === 'mastered').length;
                 const l = dw.filter(w => w.learn.completed && w.srs.status !== 'mastered').length;
                 const n = dw.filter(w => !w.learn.completed).length;
                 return `
@@ -3879,6 +4101,16 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
               <select style="width:110px;" onchange="Store.data.settings.targetStreak=Number(this.value); Store.save();">
                 <option value="2" ${s.targetStreak === 2 ? 'selected' : ''}>2 lần</option>
                 <option value="3" ${s.targetStreak === 3 ? 'selected' : ''}>3 lần</option>
+              </select>
+            </div>
+
+            <div class="form-group flex-between" style="border-top:1px solid var(--border); padding-top:0.9rem;">
+              <div>
+                <strong>Tỷ lệ nhớ mục tiêu (FSRS-7)</strong>
+                <div class="muted">Càng cao thì ôn càng dày. Áp dụng từ lần đánh giá tiếp theo.</div>
+              </div>
+              <select id="set-retention" style="width:110px;" onchange="Store.data.settings.requestRetention=Number(this.value); Store.save();">
+                ${[0.85, 0.9, 0.95].map(r => `<option value="${r}" ${SRSEngine.requestRetention() === r ? 'selected' : ''}>${Math.round(r * 100)}%</option>`).join('')}
               </select>
             </div>
 
@@ -3956,7 +4188,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
                 <div class="form-group">
                   <label>Gist ID (để trống nếu muốn bấm Tạo mới)</label>
                   <input type="text" autocomplete="off" spellcheck="false" placeholder="VD: a1b2c3d4e5f6..." value="${Utils.escapeHTML(s.gistId || '')}"
-                    onchange="Store.data.settings.gistId=GistSync.cleanGistId(this.value); Store.save();" />
+                    onchange="Store.data.settings.gistId=GistSync.cleanGistId(this.value); Store.save(); GistSync.refreshLockUI();" />
                 </div>
                 <div class="form-group">
                   <label>Tên file JSON trong Gist</label>
@@ -3971,9 +4203,10 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
               </div>
               <div class="flex-gap">
                 <button type="button" class="btn btn-sm" onclick="GistSync.createNew(this)">✨ Tạo Gist mới</button>
-                <button type="button" class="btn btn-primary btn-sm" onclick="GistSync.push(false, this)">⬆ Đẩy lên Gist</button>
                 <button type="button" class="btn btn-blue btn-sm" onclick="GistSync.pull(false, this)">⬇ Tải từ Gist</button>
+                <span id="gist-push-slot" style="display:contents">${GistSync.pushButtonHTML()}</span>
               </div>
+              <div id="gist-lock-note" class="muted mt-1" style="font-size:0.78rem; color:var(--orange);">${GistSync.lockNoteText()}</div>
               <div id="gist-sync-status" class="muted mt-1" style="font-size:0.78rem;">
                 ${GistSync.statusText || (s.lastSyncAt ? `Đồng bộ gần nhất: ${Utils.escapeHTML(s.lastSyncAt)}` : 'Chưa đồng bộ lần nào.')}
               </div>
@@ -4186,7 +4419,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
         const el = document.createElement('div');
         el.textContent = text;
         el.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2000;max-width:320px;padding:10px 14px;' +
-          'background:var(--surface,#141a45);color:var(--ink,#fff);border:2px solid var(--accent,#c8ff00);' +
+          'background:var(--surface,#141a45);color:var(--text,#fff);border:2px solid var(--accent,#c8ff00);' +
           'font:700 13px/1.35 var(--f-b,system-ui,sans-serif);box-shadow:4px 4px 0 rgba(0,0,0,.4)';
         document.body.appendChild(el);
         setTimeout(() => el.remove(), 3800);
@@ -4288,6 +4521,48 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
       _skipNextAuto: false,
       statusText: '',
 
+      /* ----- Khoá an toàn: chỉ được đẩy sau khi đã Tải (hoặc Tạo mới) đúng Gist đó trong phiên này.
+         Lưu ở bộ nhớ + sessionStorage, không bao giờ nằm trong dữ liệu học. ----- */
+      UNLOCK_KEY: 'cybr_vocab_gist_unlocked',
+      _unlockedId: '',
+
+      get hasPulled() {
+        const id = this.getConfig().gistId;
+        let unlocked = this._unlockedId;
+        if (!unlocked) {
+          try { unlocked = sessionStorage.getItem(this.UNLOCK_KEY) || ''; } catch (e) {}
+        }
+        return !!id && unlocked === id;
+      },
+
+      unlock(gistId) {
+        this._unlockedId = gistId;
+        try { sessionStorage.setItem(this.UNLOCK_KEY, gistId); } catch (e) {}
+      },
+
+      lock() {
+        clearTimeout(this._t);
+        this._unlockedId = '';
+        try { sessionStorage.removeItem(this.UNLOCK_KEY); } catch (e) {}
+      },
+
+      pushButtonHTML() {
+        return this.hasPulled
+          ? `<button type="button" id="gist-push-btn" class="btn btn-primary btn-sm" onclick="GistSync.push(false, this)">⬆ Đẩy lên Gist</button>`
+          : '';
+      },
+
+      lockNoteText() {
+        return this.hasPulled ? '' : "Hãy bấm 'Tải từ Gist' trước để mở khóa nút đẩy dữ liệu (tránh ghi đè dữ liệu trống).";
+      },
+
+      refreshLockUI() {
+        const slot = document.getElementById('gist-push-slot');
+        const note = document.getElementById('gist-lock-note');
+        if (slot) slot.innerHTML = this.pushButtonHTML();
+        if (note) note.textContent = this.lockNoteText();
+      },
+
       cleanGistId(raw) {
         const v = String(raw || '').trim();
         if (!v) return '';
@@ -4337,6 +4612,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
 
       scheduleAutoPush() {
         if (this._skipNextAuto) return;
+        if (!this.hasPulled) { clearTimeout(this._t); return; }
         const cfg = this.getConfig();
         if (!cfg.autoSync || !cfg.token || !cfg.gistId) return;
         clearTimeout(this._t);
@@ -4367,6 +4643,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
           if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
           Store.data.settings.gistId = data.id;
           Store.data.settings.lastSyncAt = this.nowStr();
+          this.unlock(data.id);
           this._skipNextAuto = true;
           Store.save();
           this._skipNextAuto = false;
@@ -4386,6 +4663,10 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
         const cfg = this.getConfig();
         if (!cfg.token || !cfg.gistId) {
           if (!silent) alert('Hãy nhập đủ GitHub Token và Gist ID (hoặc bấm "Tạo Gist mới").');
+          return;
+        }
+        if (!this.hasPulled) { // chặn mọi đường đẩy, kể cả hẹn giờ còn sót
+          if (!silent) alert(this.lockNoteText());
           return;
         }
         if (this._busy) return;
@@ -4429,6 +4710,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
         }
         if (this._busy) return;
         this._busy = true;
+        clearTimeout(this._t);
         const oldText = btn ? btn.textContent : '';
         if (btn) { btn.disabled = true; btn.textContent = 'Đang tải...'; }
         try {
@@ -4454,7 +4736,7 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
           if (!Array.isArray(parsed.decks) || !Array.isArray(parsed.words)) {
             throw new Error('Nội dung JSON trên Gist không đúng định dạng CYBR_VOCAB.');
           }
-          if (!silent && !window.confirm(`Tìm thấy ${parsed.decks.length} bộ từ (${parsed.words.length} từ) trên Gist. Thay thế dữ liệu hiện tại trên máy này?`)) {
+          if (!silent && !window.confirm(`Tìm thấy ${parsed.decks.length} bộ từ (${parsed.words.length} từ) trên Gist. Thay thế dữ liệu hiện tại trên máy này?\n\nTiến độ trên máy này chưa được đẩy lên sẽ bị thay thế.`)) {
             this.setStatus('Đã hủy tải từ Gist.');
             return;
           }
@@ -4469,10 +4751,14 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
           parsed.settings.gistFile = target.filename || cfg.file;
           parsed.settings.gistAutoSync = !!curS.gistAutoSync;
           parsed.settings.lastSyncAt = this.nowStr();
+          // giữ 1 bản dữ liệu ngay trước lần tải, phòng khi tải nhầm
+          try { localStorage.setItem(`${STORAGE_KEY}_before_pull`, JSON.stringify(Store.data)); } catch (e) {}
           Store.data = parsed;
+          Store.migrateSRS();
           this._skipNextAuto = true;
           Store.save();
           this._skipNextAuto = false;
+          this.unlock(cfg.gistId);
           Store.applyTheme();
           this.setStatus(`✓ Đã tải ${parsed.words.length} từ từ Gist lúc ${Store.data.settings.lastSyncAt}`);
           App.render();
@@ -4501,6 +4787,12 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
             if (['home', 'decks', 'stats', 'settings'].includes(App.currentTab)) App.render();
           } catch (err) {}
         });
+
+        // Đang bật tự động đẩy nhưng còn khoá → nhắc tải TRƯỚC khi học, để không mất tiến độ
+        const cfg = this.getConfig();
+        if (cfg.autoSync && cfg.token && cfg.gistId && !this.hasPulled) {
+          ExtBridge.toast("☁️ Tự động đẩy Gist đang khóa. Vào Cài đặt → 'Tải từ Gist' trước khi học.");
+        }
 
         // Cảnh báo nhẹ nếu phát hiện localStorage cũ bị lỗi JSON
         if (Store._loadCorrupted) {
