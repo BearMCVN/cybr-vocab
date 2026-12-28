@@ -4413,7 +4413,40 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
         this._t = setTimeout(() => this.post({ type: 'SYNC_DECKS', decks: this.decksPayload() }), 400);
       },
 
-      pull() { this.post({ type: 'PULL' }); },
+      // Chỉ hỏi extension xem có từ đang chờ không (chưa nhận vào web)
+      pull() {
+        if (!this._manual) this.showButton(0);
+        this.post({ type: 'PULL' });
+      },
+
+      showButton(count) {
+        let btn = document.getElementById('ext-import-btn');
+        if (!btn) {
+          if (!count) return;
+          btn = document.createElement('button');
+          btn.id = 'ext-import-btn';
+          btn.type = 'button';
+          btn.className = 'btn btn-primary';
+          btn.style.cssText = 'position:fixed;left:16px;bottom:16px;z-index:1500;';
+          btn.onclick = () => this.importNow();
+          document.body.appendChild(btn);
+        }
+        btn.textContent = `📥 Nhận ${count} từ từ extension`;
+        btn.style.display = count ? '' : 'none';
+      },
+
+      importNow() {
+        if (Store.data.settings.gistId && !GistSync.hasPulled &&
+            !confirm("Bạn chưa 'Tải từ Gist' trong phiên này. Nếu tải sau khi nhận, các từ vừa nhận sẽ bị thay thế mất.\n\nNên bấm Hủy và Tải từ Gist trước. Vẫn nhận ngay?")) return;
+        this._manual = true;
+        clearTimeout(this._wait);
+        this._wait = setTimeout(() => {
+          this._manual = false;
+          this.showButton(0);
+          this.toast('Extension không còn từ nào đang chờ.');
+        }, 1500);
+        this.post({ type: 'PULL' });
+      },
 
       toast(text) {
         const el = document.createElement('div');
@@ -4478,7 +4511,8 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
         // chỉ vẽ lại ở các tab xem danh sách, tránh làm gián đoạn phiên đang học
         if (added && ['home', 'decks'].includes(App.currentTab)) App.render();
         if (added) {
-          this.toast(`Extension: đã nhận ${added} từ mới` + (newDecks.length ? ` (bộ mới: ${newDecks.join(', ')})` : '') + (dup ? `, bỏ qua ${dup} từ trùng` : ''));
+          this.toast(`Extension: đã nhận ${added} từ mới` + (newDecks.length ? ` (bộ mới: ${newDecks.join(', ')})` : '') + (dup ? `, bỏ qua ${dup} từ trùng` : '') +
+            (Store.data.settings.gistId && !(GistSync.hasPulled && Store.data.settings.gistAutoSync) ? '. Nhớ đẩy lên Gist.' : ''));
         } else if (dup) {
           this.toast(`Extension: ${dup} từ đã có sẵn trong bộ, bỏ qua.`);
         }
@@ -4491,7 +4525,13 @@ ${JSON.stringify(items.map(i => ({ id: i.id, word: i.en, meaning: i.vi, pos: i.p
         window.addEventListener('message', (e) => {
           if (e.source !== window || !e.data || e.data.source !== 'cybr-vocab-ext') return;
           const m = e.data;
-          if (m.type === 'INBOX') this.receive(m.items);
+          if (m.type === 'INBOX') {
+            if (!this._manual) { this.showButton((m.items || []).length); return; }
+            this._manual = false;
+            clearTimeout(this._wait);
+            this.receive(m.items);
+            this.showButton(0);
+          }
           else if (m.type === 'INBOX_UPDATED') this.pull();
           else if (m.type === 'EXT_READY') { this.pushDecks(); this.pull(); }
         });
